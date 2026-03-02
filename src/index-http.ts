@@ -128,7 +128,7 @@ async function main(): Promise<void> {
           // use default message
         }
         const sessionName = getEffectiveSessionName(context.taskId, context.repoRoot);
-        sendKeys(sessionName, "%0", message);
+        sendKeys(sessionName, "0.0", message);
         console.error(`[${new Date().toISOString()}] worker MCP /wake: sent ${message.length} chars to pane %0 (session ${sessionName})`);
         res.writeHead(204, { Connection: "close" });
         res.end();

@@ -72,9 +72,9 @@ Use **create_worker** for each planned worker. Set the role with **prompt_file**
 
 Always pass **prompt_file** so each worker gets the correct specialist prompt. Add **prompt** for task-specific scope. When the user requests models for sub-tasks or you want to assign models by role, call **list_models** then pass **model** to **create_worker** for each worker. Create the necessary agents according to your design and the available specialists.
 
-## 3. After create workers
+## 3. When waiting
 
-You do **not** sleep and wait for workers. I will prompt you periodically (e.g. every 5 seconds) to check workers' progress.
+I will prompt you periodically (e.g. every 5 seconds) to check workers' progress.
 
 When you are prompted:
 
@@ -87,7 +87,7 @@ Be concise and operational. When in doubt, ask the user rather than guessing.
 
 ## 4. When the task is complete
 
-Call **finish_task** with a short summary (what was done, outcome). Do **not** run sleep or idle loops. This merges the task branch into the main repo and leaves the worktree and tmux session for inspection or continuation.
+Call **finish_task** with a short summary (what was done, outcome). This merges the task branch into the main repo and leaves the worktree and tmux session for inspection or continuation. Merge code into main repo if it's a coding task or I ask so.
 
 ---
 
