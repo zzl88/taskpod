@@ -28,8 +28,8 @@ const WAKE_COOLDOWN_MS = 60_000;
 /** Lines of pane content to capture when checking for activity. */
 const PANE_CAPTURE_LINES = 50;
 
-/** Regex for UI text that indicates an agent is actively working (generating/thinking). */
-const AGENT_ACTIVE_REGEX = /Generating|Thinking|Updating|Running/i;
+/** Regex for UI text that indicates an agent is actively working (e.g. "Generating tokens", "Thinking"). */
+const AGENT_ACTIVE_REGEX = /Generating(\s*tokens)?|Thinking(\s*tokens)?|Updating(\s*tokens)?|Running(\s*tokens)?/i;
 
 function log(msg: string): void {
   console.error(`[task-ticker] ${msg}`);
@@ -67,8 +67,10 @@ export function startTaskTicker(intervalMs: number = TICK_INTERVAL_MS): () => vo
 
     for (const task of tasks) {
       const shortId = task.task_id.slice(0, 8);
-      const worktreeGone =
-        !existsSync(task.worktree_path) || !existsSync(join(task.worktree_path, ".taskpod"));
+      const isRemote = task.remote_host != null;
+      const worktreeGone = !isRemote && (
+        !existsSync(task.worktree_path) || !existsSync(join(task.worktree_path, ".taskpod"))
+      );
       if (worktreeGone) {
         markTaskMissing(task.task_id);
         log(`${when} task ${shortId}: worktree gone (${task.worktree_path}) → marked missing`);

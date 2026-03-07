@@ -1,21 +1,29 @@
 /**
  * Task registry: single file in taskpod install dir (.taskpod/registry.json).
  * All tasks (from any project) are stored in one registry. Each entry includes repo_root.
+ * Registry is always stored locally in the taskpod install dir (where dist/ lives).
  */
 
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from "fs";
-import { dirname } from "path";
+import { dirname, resolve } from "path";
+import { fileURLToPath } from "url";
 import { getSessionName } from "./tmux.js";
 import type { TaskRegistryEntry } from "./worktree-types.js";
 
 const REGISTRY_FILENAME = "registry.json";
 const REGISTRY_DIR = ".taskpod";
 
-/** Registry root = taskpod install dir (where dist/ and package.json live). */
+/** Infer taskpod install root from this module's path (e.g. .../dist/shared/task-registry.js -> .../). */
+function getInstallRootFromModule(): string {
+  const dir = dirname(fileURLToPath(import.meta.url));
+  return resolve(dir, "..", "..");
+}
+
+/** Registry root = taskpod install dir (where dist/ and package.json live). Prefer env, then module location, so tasks are tracked locally. */
 export function getRegistryRoot(): string {
   const env = process.env.TASKPOD_INSTALL_ROOT?.trim();
   if (env) return env;
-  return process.cwd();
+  return getInstallRootFromModule();
 }
 
 function getRegistryPath(registryRoot: string): string {

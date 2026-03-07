@@ -142,6 +142,24 @@ export function buildWorkerWindowCommand(
 }
 
 /**
+ * Build the command for the PM tmux window when the task is remote (worktree on remote, PM and Worker MCP run locally).
+ * Starts local Worker MCP with TASKPOD_STATE_DIR, TASKPOD_REMOTE_WORKTREE, TASKPOD_TASK_ID; then runs agent with prompt from state dir.
+ */
+export function buildRemoteWorkerWindowCommand(
+  taskpodRoot: string,
+  taskId: string,
+  remoteWorktreePath: string,
+  promptPath: string
+): string {
+  const escapeDouble = (s: string) => s.replace(/"/g, '\\"');
+  const port = getWorkerMcpPort(taskId);
+  const stateDir = join(taskpodRoot, TASKPOD_DIR, "tasks", taskId);
+  const startWorkerMcp =
+    `(cd "${escapeDouble(taskpodRoot)}" && PORT=${port} TASKPOD_MCP=worker TASKPOD_WORKTREE="${escapeDouble(taskpodRoot)}" TASKPOD_TASK_ID="${escapeDouble(taskId)}" TASKPOD_REMOTE_WORKTREE="${escapeDouble(remoteWorktreePath)}" TASKPOD_STATE_DIR="${escapeDouble(stateDir)}" node dist/index-http.js &)`;
+  return `bash -c '${startWorkerMcp}; sleep 2; agent -f "$(cat "${escapeDouble(promptPath)}" 2>/dev/null)"; exec bash'`;
+}
+
+/**
  * Get or create tmux session for this task. Session name = taskpod-<task_id>.
  * If initialCommand is provided and we create a new session, the first window runs that command.
  * Returns session name.
@@ -191,8 +209,9 @@ export function createPane(
   const keepOpen = `${runCommand}; exec bash`;
   const escaped = keepOpen.replace(/'/g, "'\\''");
   const target = `${sessionName}:${windowIndex}`;
+  const cwdEscaped = worktreeRoot.replace(/'/g, "'\"'\"'");
   const out = execSync(
-    `tmux split-window -t ${target} -c ${worktreeRoot} -P -F '#{pane_id}' '${escaped}'`,
+    `tmux split-window -t ${target} -c '${cwdEscaped}' -P -F '#{pane_id}' '${escaped}'`,
     { encoding: "utf-8" }
   );
   return out.trim() || "%0";
@@ -267,10 +286,18 @@ function escapeShellArg(s: string): string {
 
 /**
  * Write content to worker inbox file. Runner script can watch this file.
- * Path: .taskpod/workers/<workerName>/inbox
+ * Local: .taskpod/workers/<workerName>/inbox under basePath.
+ * Remote: workers/<workerName>/inbox under basePath (state dir).
  */
-export function writeWorkerInbox(worktreeRoot: string, workerName: string, content: string): void {
-  const dir = join(worktreeRoot, TASKPOD_DIR, WORKERS_DIR, workerName);
+export function writeWorkerInbox(
+  basePath: string,
+  workerName: string,
+  content: string,
+  options?: { remote?: boolean }
+): void {
+  const dir = options?.remote
+    ? join(basePath, WORKERS_DIR, workerName)
+    : join(basePath, TASKPOD_DIR, WORKERS_DIR, workerName);
   if (!existsSync(dir)) {
     mkdirSync(dir, { recursive: true });
   }
@@ -279,10 +306,17 @@ export function writeWorkerInbox(worktreeRoot: string, workerName: string, conte
 
 /**
  * Read worker last output from file if present.
- * Path: .taskpod/workers/<workerName>/last_output
+ * Local: .taskpod/workers/<workerName>/last_output under basePath.
+ * Remote: workers/<workerName>/last_output under basePath (state dir).
  */
-export function readWorkerOutputFile(worktreeRoot: string, workerName: string): string {
-  const path = join(worktreeRoot, TASKPOD_DIR, WORKERS_DIR, workerName, "last_output");
+export function readWorkerOutputFile(
+  basePath: string,
+  workerName: string,
+  options?: { remote?: boolean }
+): string {
+  const path = options?.remote
+    ? join(basePath, WORKERS_DIR, workerName, "last_output")
+    : join(basePath, TASKPOD_DIR, WORKERS_DIR, workerName, "last_output");
   if (!existsSync(path)) {
     return "";
   }

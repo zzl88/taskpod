@@ -12,9 +12,16 @@
 
 import type { McpMode } from "./shared/server.js";
 import { createServer, createStdioTransport } from "./shared/server.js";
-import { getSubmitRepoRoot, createWorktree } from "./shared/worktree.js";
-import { ensureSession, buildWorkerWindowCommand, getWorkerMcpPort } from "./shared/tmux.js";
+import { getSubmitProjectDir, getSubmitRepoRoot, createWorktree, buildPmStartPromptContent } from "./shared/worktree.js";
+import { isRemoteProjectDir, normalizeProjectDir } from "./shared/project-dir.js";
+import { runRemoteBootstrap } from "./shared/remote-bootstrap.js";
+import { formatSshTarget } from "./shared/project-dir.js";
+import { appendTaskRegistry, getRegistryRoot } from "./shared/task-registry.js";
+import { ensureSession, buildWorkerWindowCommand, buildRemoteWorkerWindowCommand, getWorkerMcpPort } from "./shared/tmux.js";
 import { startTaskTicker } from "./submit/task-ticker.js";
+import { writeFileSync, mkdirSync } from "fs";
+import { join } from "path";
+import { saveWorktreeStateToDir } from "./worker/worktree-state.js";
 
 const VALID_MODES: McpMode[] = ["submit", "worker"];
 
@@ -32,20 +39,63 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  // CLI: submit task from command line (no MCP server). Requires TASKPOD_PROJECT_ROOT (no task under taskpod repo by default).
+  // CLI: submit task from command line (no MCP server). Requires TASKPOD_PROJECT_DIR or TASKPOD_PROJECT_ROOT.
   if (mode === "submit" && process.argv[3]) {
     const description = process.argv.slice(3).join(" ").trim();
     if (!description) {
-      console.error("Usage: TASKPOD_PROJECT_ROOT=~/workspace/<project> node dist/index.js submit \"<task description>\"");
+      console.error("Usage: TASKPOD_PROJECT_DIR=~/workspace/<project> or ssh://host/path node dist/index.js submit \"<task description>\"");
       process.exit(1);
     }
-    if (!process.env.TASKPOD_PROJECT_ROOT?.trim()) {
-      console.error("TASKPOD_PROJECT_ROOT is required for CLI submit (target repo path, e.g. export TASKPOD_PROJECT_ROOT=~/workspace/spendlens).");
-      process.exit(1);
-    }
+    const cwd = process.cwd();
+    const projectDir = getSubmitProjectDir(cwd);
+    const taskpodRoot = getRegistryRoot();
     try {
-      const repoRoot = getSubmitRepoRoot(process.cwd());
-      const taskpodRoot = process.cwd();
+      if (isRemoteProjectDir(projectDir)) {
+        const result = runRemoteBootstrap(projectDir, description, undefined);
+        const stateDir = join(taskpodRoot, ".taskpod", "tasks", result.task_id);
+        mkdirSync(stateDir, { recursive: true });
+        writeFileSync(join(stateDir, "description"), description, "utf-8");
+        const remoteRepoRoot = join(result.worktree_path, "..", "..");
+        writeFileSync(join(stateDir, "repo_root"), remoteRepoRoot, "utf-8");
+        saveWorktreeStateToDir(stateDir, {
+          task_id: result.task_id,
+          description,
+          workers: [],
+        });
+        const workerMcpPort = getWorkerMcpPort(result.task_id);
+        const mcpUrl = `http://localhost:${workerMcpPort}`;
+        const remoteHint = "\n\nThis project is on a remote host. You and all workers run locally. Use SSH MCP for all file edits and commands—do not run ssh in a shell; use only the SSH MCP tools.";
+        const pmStartPrompt = buildPmStartPromptContent(taskpodRoot, description, mcpUrl, remoteHint);
+        writeFileSync(join(stateDir, "pm_start_prompt.txt"), pmStartPrompt, "utf-8");
+        writeFileSync(join(stateDir, "ssh_target"), formatSshTarget(projectDir), "utf-8");
+        if (projectDir.port != null) {
+          writeFileSync(join(stateDir, "ssh_port"), String(projectDir.port), "utf-8");
+        }
+        appendTaskRegistry(taskpodRoot, {
+          task_id: result.task_id,
+          repo_root: result.worktree_path,
+          worktree_path: result.worktree_path,
+          description,
+          created_at: Date.now(),
+          remote_host: projectDir.host,
+          project_dir: normalizeProjectDir(projectDir),
+        });
+        const { getEffectiveSessionName } = await import("./shared/task-registry.js");
+        const sessionName = getEffectiveSessionName(result.task_id);
+        const windowCommand = buildRemoteWorkerWindowCommand(
+          taskpodRoot,
+          result.task_id,
+          result.worktree_path,
+          join(stateDir, "pm_start_prompt.txt")
+        );
+        ensureSession(sessionName, taskpodRoot, windowCommand);
+        console.log(JSON.stringify({ task_id: result.task_id, worktree_path: result.worktree_path, branch: result.branch, worker_mcp_url: mcpUrl }, null, 2));
+        console.error("");
+        console.error("Remote worktree created. PM and workers run locally. Worker MCP at " + mcpUrl + ". Use SSH MCP (not ssh command) for files/commands on the remote.");
+        console.error("Attach: tmux attach -t " + sessionName);
+        return;
+      }
+      const repoRoot = getSubmitRepoRoot(cwd);
       const { task_id, worktree_path, branch } = createWorktree(
         repoRoot,
         description,

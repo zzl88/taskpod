@@ -6,7 +6,7 @@
 /** One entry in the task registry (single file in taskpod install dir: .taskpod/registry.json). */
 export interface TaskRegistryEntry {
   task_id: string;
-  /** Git repo root for this task (project root, e.g. ~/workspace/spendlens). */
+  /** Git repo root for this task (project root, e.g. ~/workspace/spendlens). For remote tasks, path on the remote. */
   repo_root: string;
   worktree_path: string;
   description: string;
@@ -17,6 +17,12 @@ export interface TaskRegistryEntry {
   missing_at?: number;
   /** User-friendly tmux session name set by PM (e.g. via rename_session). When set, used instead of taskpod-<short_id>. */
   tmux_session_name?: string;
+  /** For remote tasks: SSH host (e.g. from ssh://user@host/path). */
+  remote_host?: string;
+  /** Optional worker MCP URL (for remote tasks still localhost since Worker MCP runs locally). */
+  worker_mcp_url?: string;
+  /** Canonical project dir for matching in list_tasks (e.g. normalized ssh URL). */
+  project_dir?: string;
 }
 
 /** One worker in a worktree: name, prompt, tmux session and pane (pane id e.g. "%1"). */

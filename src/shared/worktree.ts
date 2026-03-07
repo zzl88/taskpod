@@ -6,6 +6,7 @@
 import { execSync } from "child_process";
 import { writeFileSync, mkdirSync, existsSync, copyFileSync, readFileSync, readdirSync } from "fs";
 import { join, resolve } from "path";
+import { parseProjectDir, type ProjectDir } from "./project-dir.js";
 import { appendTaskRegistry } from "./task-registry.js";
 import { getWorkerMcpPort } from "./tmux.js";
 import type { WorktreeState } from "./worktree-types.js";
@@ -25,6 +26,15 @@ function expandTilde(path: string): string {
   return s;
 }
 
+/** True when running in a remote context (SSH or Dev Container). */
+function isRemoteContext(): boolean {
+  return !!(
+    process.env.REMOTE_CONTAINERS === "true" ||
+    process.env.SSH_CONNECTION ||
+    process.env.CURSOR_REMOTE
+  );
+}
+
 /**
  * Resolve git repo root (or worktree root) from cwd.
  * Throws if not in a git repo.
@@ -37,18 +47,45 @@ export function getRepoRoot(cwd: string): string {
     });
     return out.trim();
   } catch {
-    throw new Error("Not a git repository. Run submit_task from the main repo root.");
+    const remoteHint = isRemoteContext()
+      ? " In SSH/Dev Container, ensure the path is the project git root as seen in this environment and that git is installed."
+      : "";
+    throw new Error(
+      "Not a git repository. Run submit_task from the main repo root." + remoteHint
+    );
   }
 }
 
 /**
- * Resolve the repo root to use for submit MCP. If TASKPOD_PROJECT_ROOT is set (e.g. ~/workspace/spendlens),
- * that directory is used as the project/git root; otherwise cwd is used. The path must be a git repository.
+ * Resolve the project dir for submit MCP / CLI. Prefer TASKPOD_PROJECT_DIR; if unset, use TASKPOD_PROJECT_ROOT.
+ * Value may be a local path or remote (ssh://[user@]host:/path). Returns parsed ProjectDir.
+ */
+export function getSubmitProjectDir(cwd: string): ProjectDir {
+  const envDir = process.env.TASKPOD_PROJECT_DIR?.trim();
+  const envRoot = process.env.TASKPOD_PROJECT_ROOT?.trim();
+  const value = envDir || envRoot;
+  if (value) return parseProjectDir(value);
+  return parseProjectDir(cwd);
+}
+
+/**
+ * Resolve the repo root to use for submit MCP when project is local. If TASKPOD_PROJECT_ROOT is set (e.g. ~/workspace/spendlens),
+ * that directory is used as the project/git root; otherwise cwd is used. The path must exist and be a git repository.
+ * In SSH/Dev Container, use paths as seen in the remote environment (e.g. /workspaces/spendlens).
+ * For remote project dir use getSubmitProjectDir and branch on kind.
  */
 export function getSubmitRepoRoot(cwd: string): string {
   const envRoot = process.env.TASKPOD_PROJECT_ROOT?.trim();
   if (envRoot) {
     const absolute = resolve(expandTilde(envRoot));
+    if (!existsSync(absolute)) {
+      const remoteHint = isRemoteContext()
+        ? " In SSH/Dev Container, use the project path as seen in this environment (e.g. /workspaces/myproject)."
+        : "";
+      throw new Error(
+        `TASKPOD_PROJECT_ROOT path does not exist: ${absolute}.${remoteHint}`
+      );
+    }
     return getRepoRoot(absolute);
   }
   return getRepoRoot(cwd);
@@ -98,18 +135,20 @@ export function resolveProjectRoot(path: string): string {
 }
 
 /**
- * Create a new worktree for a task, bootstrap .taskpod files, and register the task.
+ * Create a new worktree for a task, bootstrap .taskpod files, and optionally register the task.
  * Returns task_id and worktree_path.
  * When promptsSourceRoot is set (e.g. taskpod repo when submitting from CLI), PM and
  * specialist prompts are copied from there so the PM agent gets "create workers" instructions
  * even when the target repo has no specialists/ directory.
+ * When skipRegistry is true (e.g. remote bootstrap), the task is not appended to the local registry.
  */
 export function createWorktree(
   repoRoot: string,
   description: string,
   taskId?: string,
   promptsSourceRoot?: string,
-  registryRoot?: string
+  registryRoot?: string,
+  skipRegistry?: boolean
 ): { task_id: string; worktree_path: string; branch: string } {
   const id = taskId ?? crypto.randomUUID();
   const shortId = id.slice(0, 8);
@@ -174,23 +213,44 @@ export function createWorktree(
       copyFileSync(join(specialistsDir, name), join(promptsDir, name));
     }
   }
-  // Combined start prompt for Cursor Agent: project-manager prompt + task + MCP URL. Escape " as \" so agent "$(cat ...)" is safe.
+  // Combined start prompt for Cursor Agent: full PM instructions + task + MCP URL. Escape " as \" so agent "$(cat ...)" is safe.
   const mcpUrl = `http://localhost:${workerMcpPort}`;
-  const pmPromptContent = existsSync(worktreePmPrompt) ? readFileSync(worktreePmPrompt, "utf-8") : "";
-  const combined = `${pmPromptContent.trim()}\n\n---\n\nTask: ${description}\n\nWorker MCP URL (connect to use tools): ${mcpUrl}`;
+  const combined = buildPmStartPromptContent(specialistsRoot, description, mcpUrl);
   writeFileSync(join(taskpodDir, "pm_start_prompt.txt"), combined.replace(/"/g, '\\"'), "utf-8");
 
-  const entry: TaskRegistryEntry = {
-    task_id: id,
-    repo_root: repoRoot,
-    worktree_path: worktreePath,
-    description,
-    created_at: Date.now(),
-  };
-  const regRoot = registryRoot ?? promptsSourceRoot ?? repoRoot;
-  appendTaskRegistry(regRoot, entry);
+  if (!skipRegistry) {
+    const entry: TaskRegistryEntry = {
+      task_id: id,
+      repo_root: repoRoot,
+      worktree_path: worktreePath,
+      description,
+      created_at: Date.now(),
+    };
+    const regRoot = registryRoot ?? promptsSourceRoot ?? repoRoot;
+    appendTaskRegistry(regRoot, entry);
+  }
 
   return { task_id: id, worktree_path: worktreePath, branch };
+}
+
+/**
+ * Build the combined PM start prompt: full project-manager prompt + task + Worker MCP URL.
+ * Use this so the PM gets instructions on how to connect (initialize, MCP-Session-Id, etc.).
+ * @param promptsSourceRoot - Directory that contains specialists/ (e.g. taskpod install root).
+ * @param description - Task description.
+ * @param mcpUrl - Worker MCP URL (e.g. http://localhost:9316).
+ * @param remoteHint - Optional line for remote tasks (SSH MCP, etc.).
+ */
+export function buildPmStartPromptContent(
+  promptsSourceRoot: string,
+  description: string,
+  mcpUrl: string,
+  remoteHint?: string
+): string {
+  const pmPromptPath = join(promptsSourceRoot, "specialists", "project-manager-agent-prompt.md");
+  const pmPromptContent = existsSync(pmPromptPath) ? readFileSync(pmPromptPath, "utf-8") : "";
+  const taskBlock = `Task: ${description}\n\nWorker MCP URL (connect to use tools): ${mcpUrl}${remoteHint ?? ""}`;
+  return `${pmPromptContent.trim()}\n\n---\n\n${taskBlock}`;
 }
 
 /** Branch name used for a task worktree (taskpod-<short_id>). */

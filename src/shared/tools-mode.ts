@@ -3,22 +3,45 @@
  * Worker MCP is only visible to the PM agent when running from a task worktree.
  */
 
-import { execSync } from "child_process";
+import { execSync, spawnSync } from "child_process";
 import { readFileSync, readdirSync, existsSync, mkdirSync, writeFileSync } from "fs";
 import { join } from "path";
 import {
-  getSubmitRepoRoot,
+  parseProjectDir,
+  isRemoteProjectDir,
+  normalizeProjectDir,
+  formatSshTarget,
+  type RemoteProjectDir,
+} from "./project-dir.js";
+import { runRemoteBootstrap } from "./remote-bootstrap.js";
+import {
+  getSubmitProjectDir,
+  getRepoRoot,
   createWorktree,
   findWorktreeRoot,
   resolveProjectRoot,
   mergeWorktreeBranchIntoRepo,
   getTaskBranchName,
+  buildPmStartPromptContent,
 } from "./worktree.js";
-import { loadTaskRegistry, getEffectiveSessionName, updateTaskSessionName } from "./task-registry.js";
-import { loadWorktreeState, saveWorktreeState } from "../worker/worktree-state.js";
+import {
+  loadTaskRegistry,
+  appendTaskRegistry,
+  getRegistryRoot,
+  getEffectiveSessionName,
+  updateTaskSessionName,
+  markTaskCompleted,
+} from "./task-registry.js";
+import {
+  loadWorktreeState,
+  saveWorktreeState,
+  loadWorktreeStateFromDir,
+  saveWorktreeStateToDir,
+} from "../worker/worktree-state.js";
 import {
   ensureSession,
   buildWorkerWindowCommand,
+  buildRemoteWorkerWindowCommand,
   getWorkerMcpPort,
   renameSession,
   createPane,
@@ -203,6 +226,10 @@ const PROMPT_FILE_SHORTHAND: Record<string, string> = {
   worker: "generalist-agent-prompt.md",
 };
 
+/**
+ * Resolve worker prompt text. For remote tasks (TASKPOD_STATE_DIR set), load from taskpod
+ * install specialists/ since the worktree is on the remote host.
+ */
 function resolveWorkerPrompt(
   worktreeRoot: string,
   prompt: string | undefined,
@@ -214,17 +241,35 @@ function resolveWorkerPrompt(
     const fileName =
       PROMPT_FILE_SHORTHAND[normalized] ??
       (normalized.endsWith(".md") ? normalized : `${normalized}-agent-prompt.md`);
-    const promptPath = join(worktreeRoot, ".taskpod", "prompts", fileName);
-    if (existsSync(promptPath)) {
-      text = readFileSync(promptPath, "utf-8").trim();
+
+    const stateDir = process.env.TASKPOD_STATE_DIR?.trim();
+    if (stateDir) {
+      const taskpodRoot = getRegistryRoot();
+      const promptPath = join(taskpodRoot, "specialists", fileName);
+      if (existsSync(promptPath)) {
+        text = readFileSync(promptPath, "utf-8").trim();
+      } else {
+        const specialistsDir = join(taskpodRoot, "specialists");
+        const available = existsSync(specialistsDir)
+          ? readdirSync(specialistsDir).filter((f) => f.endsWith(".md")).join(", ")
+          : "none";
+        throw new Error(
+          `prompt_file "${promptFile}" not found (resolved to ${fileName}). Available in specialists/: ${available}. Use prompt_file: "developer", "developer-python", "developer-typescript", "developer-go", "reviewer", "tester", or "generalist".`
+        );
+      }
     } else {
-      const promptsDir = join(worktreeRoot, ".taskpod", "prompts");
-      const available = existsSync(promptsDir)
-        ? readdirSync(promptsDir).filter((f) => f.endsWith(".md")).join(", ")
-        : "none";
-      throw new Error(
-        `prompt_file "${promptFile}" not found (resolved to ${fileName}). Available in .taskpod/prompts/: ${available}. Use prompt_file: "developer", "developer-python", "developer-typescript", "developer-go", "reviewer", "tester", or "generalist" for role prompts.`
-      );
+      const promptPath = join(worktreeRoot, ".taskpod", "prompts", fileName);
+      if (existsSync(promptPath)) {
+        text = readFileSync(promptPath, "utf-8").trim();
+      } else {
+        const promptsDir = join(worktreeRoot, ".taskpod", "prompts");
+        const available = existsSync(promptsDir)
+          ? readdirSync(promptsDir).filter((f) => f.endsWith(".md")).join(", ")
+          : "none";
+        throw new Error(
+          `prompt_file "${promptFile}" not found (resolved to ${fileName}). Available in .taskpod/prompts/: ${available}. Use prompt_file: "developer", "developer-python", "developer-typescript", "developer-go", "reviewer", "tester", or "generalist" for role prompts.`
+        );
+      }
     }
   }
   if (prompt != null && prompt.trim()) {
@@ -281,6 +326,79 @@ function handleMainTool(
   switch (name) {
     case "submit_task": {
       const parsed = submitTaskInputSchema.parse(args);
+      const projectDir = parseProjectDir(parsed.repo_root);
+
+      if (isRemoteProjectDir(projectDir)) {
+        let result: { task_id: string; worktree_path: string; branch: string };
+        try {
+          result = runRemoteBootstrap(
+            projectDir as RemoteProjectDir,
+            parsed.description,
+            parsed.task_id
+          );
+        } catch (err) {
+          return {
+            ...jsonContent({
+              error: err instanceof Error ? err.message : String(err),
+            }),
+            isError: true,
+          };
+        }
+        const stateDir = join(_ctx.taskpodRoot, ".taskpod", "tasks", result.task_id);
+        mkdirSync(stateDir, { recursive: true });
+        writeFileSync(join(stateDir, "description"), parsed.description, "utf-8");
+        const remoteRepoRoot = join(result.worktree_path, "..", "..");
+        writeFileSync(join(stateDir, "repo_root"), remoteRepoRoot, "utf-8");
+        const initialState = {
+          task_id: result.task_id,
+          description: parsed.description,
+          workers: [],
+        };
+        saveWorktreeStateToDir(stateDir, initialState);
+        const workerMcpPort = getWorkerMcpPort(result.task_id);
+        const mcpUrl = `http://localhost:${workerMcpPort}`;
+        const remoteHint =
+          "\n\nThis project is on a remote host. You and all workers run locally. Use SSH MCP for all file edits and commands—do not run ssh in a shell; use only the SSH MCP tools.";
+        const pmStartPrompt = buildPmStartPromptContent(
+          _ctx.taskpodRoot,
+          parsed.description,
+          mcpUrl,
+          remoteHint
+        );
+        writeFileSync(join(stateDir, "pm_start_prompt.txt"), pmStartPrompt, "utf-8");
+        writeFileSync(join(stateDir, "ssh_target"), formatSshTarget(projectDir), "utf-8");
+        if (projectDir.port != null) {
+          writeFileSync(join(stateDir, "ssh_port"), String(projectDir.port), "utf-8");
+        }
+        appendTaskRegistry(_ctx.taskpodRoot, {
+          task_id: result.task_id,
+          repo_root: result.worktree_path,
+          worktree_path: result.worktree_path,
+          description: parsed.description,
+          created_at: Date.now(),
+          remote_host: projectDir.host,
+          project_dir: normalizeProjectDir(projectDir),
+        });
+        const sessionName = getEffectiveSessionName(result.task_id);
+        const windowCommand = buildRemoteWorkerWindowCommand(
+          _ctx.taskpodRoot,
+          result.task_id,
+          result.worktree_path,
+          join(stateDir, "pm_start_prompt.txt")
+        );
+        ensureSession(sessionName, _ctx.taskpodRoot, windowCommand);
+        return jsonContent({
+          task_id: result.task_id,
+          worktree_path: result.worktree_path,
+          branch: result.branch,
+          worker_mcp_url: mcpUrl,
+          message:
+            "Remote worktree created. PM and workers run locally; Worker MCP at " +
+            mcpUrl +
+            ". Use SSH MCP (not ssh command) for files/commands on the remote project.",
+        });
+      }
+
       const repoRoot = resolveProjectRoot(parsed.repo_root);
       const result = createWorktree(
         repoRoot,
@@ -305,14 +423,33 @@ function handleMainTool(
     }
     case "list_tasks": {
       const parsed = listTasksInputSchema.parse(args ?? {});
-      const repoRoot = resolveProjectRoot(parsed.repo_root);
+      const projectDir = parseProjectDir(parsed.repo_root);
       const all = loadTaskRegistry(_ctx.taskpodRoot);
-      const entries = all.filter((e) => e.repo_root === repoRoot);
+      const entries = isRemoteProjectDir(projectDir)
+        ? all.filter(
+            (e) =>
+              e.project_dir === normalizeProjectDir(projectDir) ||
+              (e.remote_host != null && e.repo_root === projectDir.path)
+          )
+        : all.filter((e) => e.repo_root === resolveProjectRoot(parsed.repo_root));
       return jsonContent({ tasks: entries });
     }
     default:
       return { ...jsonContent({ error: `Unknown tool: ${name}` }), isError: true };
   }
+}
+
+function isRemoteTask(): boolean {
+  return !!process.env.TASKPOD_STATE_DIR?.trim();
+}
+
+function getWorktreeBaseForFs(ctx: WorktreeContext): string {
+  const stateDir = process.env.TASKPOD_STATE_DIR?.trim();
+  return stateDir ? stateDir : ctx.worktreeRoot;
+}
+
+function getWorktreeRootForPane(ctx: WorktreeContext): string {
+  return isRemoteTask() ? getRegistryRoot() : ctx.worktreeRoot;
 }
 
 function handleWorktreeTool(
@@ -328,9 +465,10 @@ function handleWorktreeTool(
           : 200;
       const outputs: Record<string, string> = {};
       const sessionName = getEffectiveSessionName(ctx.taskId);
+      const baseFs = getWorktreeBaseForFs(ctx);
       for (const w of ctx.state.workers) {
         const pane = capturePane(sessionName, w.tmux_pane, lines);
-        const fileOut = readWorkerOutputFile(ctx.worktreeRoot, w.name);
+        const fileOut = readWorkerOutputFile(baseFs, w.name, { remote: isRemoteTask() });
         outputs[w.name] = fileOut || pane || "";
       }
       return jsonContent({ outputs });
@@ -341,7 +479,9 @@ function handleWorktreeTool(
       if (!worker) {
         return { ...jsonContent({ error: `Worker not found: ${parsed.worker_name}` }), isError: true };
       }
-      writeWorkerInbox(ctx.worktreeRoot, parsed.worker_name, parsed.content);
+      writeWorkerInbox(getWorktreeBaseForFs(ctx), parsed.worker_name, parsed.content, {
+        remote: isRemoteTask(),
+      });
       let paneNote: string | undefined;
       try {
         const sessionName = getEffectiveSessionName(ctx.taskId);
@@ -362,16 +502,20 @@ function handleWorktreeTool(
       }
       const promptText = resolveWorkerPrompt(ctx.worktreeRoot, parsed.prompt, parsed.prompt_file);
       const sessionName = getEffectiveSessionName(ctx.taskId);
-      ensureSession(sessionName, ctx.worktreeRoot);
+      const baseFs = getWorktreeBaseForFs(ctx);
+      const paneRoot = getWorktreeRootForPane(ctx);
+      ensureSession(sessionName, paneRoot);
 
-      const workersDir = join(ctx.worktreeRoot, ".taskpod", "workers", parsed.name);
+      const workersDir = isRemoteTask()
+        ? join(baseFs, "workers", parsed.name)
+        : join(ctx.worktreeRoot, ".taskpod", "workers", parsed.name);
       if (!existsSync(workersDir)) {
         mkdirSync(workersDir, { recursive: true });
       }
       const promptFilePath = join(workersDir, "prompt");
       writeFileSync(promptFilePath, promptText, "utf-8");
 
-      writeWorkerInbox(ctx.worktreeRoot, parsed.name, promptText);
+      writeWorkerInbox(baseFs, parsed.name, promptText, { remote: isRemoteTask() });
 
       const runCmd = buildAgentCommand(
         DEFAULT_AGENT_COMMAND,
@@ -380,7 +524,7 @@ function handleWorktreeTool(
         parsed.name,
         parsed.model
       );
-      const paneId = createPane(sessionName, "0", ctx.worktreeRoot, runCmd);
+      const paneId = createPane(sessionName, "0", paneRoot, runCmd);
 
       const entry: WorkerEntry = {
         name: parsed.name,
@@ -441,10 +585,59 @@ function handleWorktreeTool(
     }
     case "finish_task": {
       const parsed = finishTaskInputSchema.parse(args);
-      const donePath = join(ctx.worktreeRoot, ".taskpod", "DONE.md");
-      const content = `# Task complete\n\n${parsed.summary}\n\nCompleted at: ${new Date().toISOString()}\n`;
-      writeFileSync(donePath, content, "utf-8");
       const branch = getTaskBranchName(ctx.taskId);
+      const content = `# Task complete\n\n${parsed.summary}\n\nCompleted at: ${new Date().toISOString()}\n`;
+
+      const stateDir = process.env.TASKPOD_STATE_DIR?.trim();
+      if (stateDir && existsSync(join(stateDir, "ssh_target"))) {
+        const sshTarget = readFileSync(join(stateDir, "ssh_target"), "utf-8").trim();
+        const sshPortArg: string[] = [];
+        const portPath = join(stateDir, "ssh_port");
+        if (existsSync(portPath)) {
+          const port = readFileSync(portPath, "utf-8").trim();
+          if (port) sshPortArg.push("-p", port);
+        }
+        const worktreeEscaped = "'" + ctx.worktreeRoot.replace(/'/g, "'\"'\"'") + "'";
+        const repoEscaped = "'" + ctx.repoRoot.replace(/'/g, "'\"'\"'") + "'";
+        const mkdirAndWrite = spawnSync(
+          "ssh",
+          [...sshPortArg, sshTarget, `mkdir -p ${worktreeEscaped}/.taskpod && cat > ${worktreeEscaped}/.taskpod/DONE.md`],
+          { input: content, encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"] }
+        );
+        if (mkdirAndWrite.status !== 0) {
+          return {
+            ...jsonContent({
+              finished: true,
+              merged: false,
+              error: "Failed to write DONE.md on remote: " + (mkdirAndWrite.stderr?.trim() || String(mkdirAndWrite.status)),
+            }),
+            isError: true,
+          };
+        }
+        const mergeResult = spawnSync("ssh", [...sshPortArg, sshTarget, `cd ${repoEscaped} && git merge ${branch} --no-edit`], {
+          encoding: "utf-8",
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        markTaskCompleted(ctx.taskId);
+        if (mergeResult.status === 0) {
+          return jsonContent({
+            finished: true,
+            merged: true,
+            branch,
+            note: "Wrote .taskpod/DONE.md on remote. Merged branch " + branch + " into main repo. Task marked complete.",
+          });
+        }
+        return jsonContent({
+          finished: true,
+          merged: false,
+          merge_error: mergeResult.stderr?.trim() || String(mergeResult.status),
+          branch,
+          note: "Wrote .taskpod/DONE.md on remote. Task marked complete. Merge failed on remote.",
+        });
+      }
+
+      const donePath = join(ctx.worktreeRoot, ".taskpod", "DONE.md");
+      writeFileSync(donePath, content, "utf-8");
       const mergeResult = mergeWorktreeBranchIntoRepo(ctx.repoRoot, ctx.taskId);
       if (mergeResult.merged) {
         return jsonContent({
@@ -474,12 +667,36 @@ function handleWorktreeTool(
 }
 
 export function buildSubmitContext(cwd: string): MainContext {
-  const repoRoot = getSubmitRepoRoot(cwd);
-  const taskpodRoot = process.env.TASKPOD_INSTALL_ROOT?.trim() || cwd;
+  const projectDir = getSubmitProjectDir(cwd);
+  const repoRoot =
+    projectDir.kind === "local" ? getRepoRoot(projectDir.path) : projectDir.path;
+  const taskpodRoot = getRegistryRoot();
   return { mode: "main", repoRoot, taskpodRoot };
 }
 
 export function buildWorkerContext(cwd: string): WorktreeContext {
+  const stateDir = process.env.TASKPOD_STATE_DIR?.trim();
+  const remoteWorktree = process.env.TASKPOD_REMOTE_WORKTREE?.trim();
+  const taskIdEnv = process.env.TASKPOD_TASK_ID?.trim();
+
+  if (stateDir && remoteWorktree && taskIdEnv) {
+    const descPath = join(stateDir, "description");
+    const repoRootPath = join(stateDir, "repo_root");
+    const description = existsSync(descPath) ? readFileSync(descPath, "utf-8") : "";
+    const repoRoot = existsSync(repoRootPath) ? readFileSync(repoRootPath, "utf-8").trim() : remoteWorktree;
+    const state = loadWorktreeStateFromDir(stateDir, taskIdEnv, description);
+    const saveState = () => saveWorktreeStateToDir(stateDir, state);
+    return {
+      mode: "worktree",
+      worktreeRoot: remoteWorktree,
+      repoRoot,
+      state,
+      saveState,
+      taskId: taskIdEnv,
+      description,
+    };
+  }
+
   const worktreeRoot = findWorktreeRoot(cwd);
   if (!worktreeRoot) {
     throw new Error(

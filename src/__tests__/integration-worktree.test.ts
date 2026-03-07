@@ -12,7 +12,7 @@ import {
   buildWorkerContext,
   handleToolCallForMode,
 } from "../shared/tools-mode.js";
-import { loadTaskRegistry } from "../shared/task-registry.js";
+import { loadTaskRegistry, appendTaskRegistry } from "../shared/task-registry.js";
 
 function parseResult(result: { content: Array<{ text: string }>; isError?: boolean }) {
   const data = JSON.parse(result.content[0].text);
@@ -187,5 +187,40 @@ describe("integration: submit task and PM agents", () => {
     const registryRoot = buildSubmitContext(repoRoot).taskpodRoot;
     const entries = loadTaskRegistry(registryRoot);
     expect(entries.some((e) => e.task_id === taskId)).toBe(true);
+  });
+
+  it("submit_task with remote repo_root does not require TASKPOD_REMOTE_INSTALL_ROOT", () => {
+    const submitCtx = buildSubmitContext(repoRoot);
+    const result = handleToolCallForMode(submitCtx, "submit_task", {
+      description: "Remote task",
+      repo_root: "ssh://host/workspaces/proj",
+    });
+    expect(result.isError).toBe(true);
+    const data = JSON.parse(result.content[0].text);
+    expect(data.error).not.toContain("TASKPOD_REMOTE_INSTALL_ROOT");
+  });
+
+  it("list_tasks with remote repo_root matches entries with project_dir", () => {
+    const registryRoot = buildSubmitContext(repoRoot).taskpodRoot;
+    const remoteTaskId = "00000000-0000-4000-8000-000000000001";
+    appendTaskRegistry(registryRoot, {
+      task_id: remoteTaskId,
+      repo_root: "/workspaces/proj/.worktrees/" + remoteTaskId,
+      worktree_path: "/workspaces/proj/.worktrees/" + remoteTaskId,
+      description: "Remote task",
+      created_at: Date.now(),
+      remote_host: "host",
+      project_dir: "ssh://host/workspaces/proj",
+    });
+    const submitCtx = buildSubmitContext(repoRoot);
+    const result = handleToolCallForMode(submitCtx, "list_tasks", {
+      repo_root: "ssh://host/workspaces/proj",
+    });
+    expect(result.isError).toBeFalsy();
+    const data = parseResult(result);
+    expect(Array.isArray(data.tasks)).toBe(true);
+    const remoteTask = data.tasks.find((t: { task_id: string }) => t.task_id === remoteTaskId);
+    expect(remoteTask).toBeDefined();
+    expect(remoteTask.description).toBe("Remote task");
   });
 });
